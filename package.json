@@ -1,0 +1,17 @@
+{
+  "name": "vtuber-studio",
+  "private": true,
+  "version": "1.0.0",
+  "scripts": {
+    "dev": "concurrently \"pnpm --filter studio dev\" \"pnpm --filter overlay dev\" \"pnpm --filter server dev\"",
+    "build": "pnpm --filter studio build && pnpm --filter overlay build && pnpm --filter server build",
+    "lint": "pnpm -r lint"
+  },
+  "devDependencies": {
+    "concurrently": "^8.2.2",
+    "typescript": "^5.4.5"
+  },
+  "dependencies": {
+    "radix-ui": "^1.4.3"
+  }
+}

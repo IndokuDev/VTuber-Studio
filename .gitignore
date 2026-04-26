@@ -1,0 +1,12 @@
+node_modules/
+output_folder/
+apps/overlay/node_modules/
+apps/studio/node_modules/
+apps/server/node_modules/
+apps/studio/dist/
+apps/server/.env
+claude/
+
+sprite.png
+main.py
+blueprint.md
