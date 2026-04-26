@@ -5,10 +5,15 @@ import { v4 as uuid } from 'uuid'
 import type { Bone } from '@vtuber/shared-types'
 import { Button } from '@/components/ui/button'
 import { cn } from '@/lib/utils'
-import {
-  RiCursorLine, RiMagicLine, RiEyeLine, RiGridLine, RiDeleteBinLine
-} from 'react-icons/ri'
+import { RiCursorLine, RiMagicLine, RiEyeLine, RiGridLine, RiDeleteBinLine } from 'react-icons/ri'
 import { PiBone } from 'react-icons/pi'
+
+const SERVER = 'http://localhost:3001'
+function resolveUrl(url: string): string {
+  if (!url) return ''
+  if (url.startsWith('data:') || url.startsWith('http')) return url
+  return `${SERVER}${url}`
+}
 
 type EditorMode = 'select' | 'bone'
 
@@ -19,6 +24,7 @@ export default function MeshEditor() {
   } = useRigStore()
 
   const canvasRef = useRef<HTMLCanvasElement>(null)
+  const containerRef = useRef<HTMLDivElement>(null)
   const [mode, setMode] = useState<EditorMode>('select')
   const [selectedBoneId, setSelectedBoneId] = useState<string | null>(null)
   const [draggingBone, setDraggingBone] = useState<{ id: string; part: 'head' | 'tail' } | null>(null)
@@ -26,13 +32,36 @@ export default function MeshEditor() {
   const [pan, setPan] = useState({ x: 0, y: 0 })
   const panRef = useRef(false)
   const lastMouseRef = useRef({ x: 0, y: 0 })
+  const spaceRef = useRef(false)
 
   const part = activeRig?.parts.find((p) => p.id === selectedPartId)
-  const atlasUrl = activeRig?.textureAtlasUrl
+  const atlasUrl = activeRig?.textureAtlasUrl ? resolveUrl(activeRig.textureAtlasUrl) : null
 
-  // Canvas size
-  const CW = 640, CH = 480
+  // Canvas fills container
+  const [canvasSize, setCanvasSize] = useState({ w: 800, h: 600 })
+  useEffect(() => {
+    const el = containerRef.current
+    if (!el) return
+    const ro = new ResizeObserver(() => {
+      setCanvasSize({ w: el.clientWidth, h: el.clientHeight })
+    })
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [])
 
+  const CW = canvasSize.w
+  const CH = canvasSize.h
+
+  // Space key for pan
+  useEffect(() => {
+    const down = (e: KeyboardEvent) => { if (e.code === 'Space') { spaceRef.current = true; e.preventDefault() } }
+    const up = (e: KeyboardEvent) => { if (e.code === 'Space') spaceRef.current = false }
+    window.addEventListener('keydown', down)
+    window.addEventListener('keyup', up)
+    return () => { window.removeEventListener('keydown', down); window.removeEventListener('keyup', up) }
+  }, [])
+
+  // Render loop
   useEffect(() => {
     const canvas = canvasRef.current
     if (!canvas) return
@@ -41,8 +70,6 @@ export default function MeshEditor() {
 
     function draw() {
       ctx.clearRect(0, 0, CW, CH)
-
-      // Background
       drawCheckerboard(ctx, CW, CH)
 
       ctx.save()
@@ -50,101 +77,108 @@ export default function MeshEditor() {
       ctx.scale(zoom, zoom)
 
       if (!part) {
+        ctx.fillStyle = 'rgba(255,255,255,0.1)'
+        ctx.font = '14px sans-serif'
+        ctx.textAlign = 'center'
+        ctx.fillText('Select a part from the list', 0, 0)
         ctx.restore()
         rafId = requestAnimationFrame(draw)
         return
       }
 
-      // Draw texture patch for this part
+      // Draw texture
       if (atlasUrl) {
         const img = getImage(atlasUrl)
-        if (img && img.complete) {
-          // Clip to part region and draw
-          ctx.save()
-          // Create clipping path from triangles
-          for (const [a, b, c] of part.triangles) {
-            ctx.beginPath()
-            ctx.moveTo(part.vertices[a].x, part.vertices[a].y)
-            ctx.lineTo(part.vertices[b].x, part.vertices[b].y)
-            ctx.lineTo(part.vertices[c].x, part.vertices[c].y)
-            ctx.closePath()
-          }
-          // Draw image mapped to UV
+        if (img && img.complete && img.naturalWidth > 0) {
           const r = part.uvRegion
-          const w = part.vertices[part.vertices.length - 1].x - part.vertices[0].x
-          const h = part.vertices[part.vertices.length - 1].y - part.vertices[0].y
-          ctx.drawImage(
-            img,
-            r.x, r.y, r.width, r.height,
-            part.vertices[0].x, part.vertices[0].y,
-            r.width, r.height
-          )
+          // Draw texture patch directly mapped to vertex bounds
+          ctx.save()
+
+          // Build clipping region from mesh outline
+          if (part.triangles.length > 0) {
+            ctx.beginPath()
+            for (const [a, b, c] of part.triangles) {
+              const va = part.vertices[a]
+              const vb = part.vertices[b]
+              const vc = part.vertices[c]
+              if (!va || !vb || !vc) continue
+              ctx.moveTo(va.x, va.y)
+              ctx.lineTo(vb.x, vb.y)
+              ctx.lineTo(vc.x, vc.y)
+              ctx.closePath()
+            }
+            ctx.clip()
+          }
+
+          // Draw atlas cropped to this region, positioned at vertex origin
+          const x0 = part.vertices[0]?.x ?? -r.width / 2
+          const y0 = part.vertices[0]?.y ?? -r.height / 2
+          ctx.drawImage(img, r.x, r.y, r.width, r.height, x0, y0, r.width, r.height)
           ctx.restore()
         }
       }
 
-      // Draw mesh wireframe
-      if (showMesh) {
-        ctx.strokeStyle = 'rgba(99, 102, 241, 0.4)'
-        ctx.lineWidth = 0.5 / zoom
+      // Mesh wireframe
+      if (showMesh && part.triangles.length > 0) {
+        ctx.strokeStyle = 'rgba(99,102,241,0.5)'
+        ctx.lineWidth = 0.8 / zoom
         for (const [a, b, c] of part.triangles) {
+          const va = part.vertices[a]
+          const vb = part.vertices[b]
+          const vc = part.vertices[c]
+          if (!va || !vb || !vc) continue
           ctx.beginPath()
-          ctx.moveTo(part.vertices[a].x, part.vertices[a].y)
-          ctx.lineTo(part.vertices[b].x, part.vertices[b].y)
-          ctx.lineTo(part.vertices[c].x, part.vertices[c].y)
+          ctx.moveTo(va.x, va.y)
+          ctx.lineTo(vb.x, vb.y)
+          ctx.lineTo(vc.x, vc.y)
           ctx.closePath()
           ctx.stroke()
         }
-
         // Vertices
+        ctx.fillStyle = 'rgba(99,102,241,0.7)'
         for (const v of part.vertices) {
           ctx.beginPath()
-          ctx.arc(v.x, v.y, 2 / zoom, 0, Math.PI * 2)
-          ctx.fillStyle = 'rgba(99, 102, 241, 0.6)'
+          ctx.arc(v.x, v.y, 2.5 / zoom, 0, Math.PI * 2)
           ctx.fill()
         }
       }
 
-      // Draw bones
-      if (showBones) {
+      // Bones
+      if (showBones && part.bones.length > 0) {
         for (const bone of part.bones) {
           const isSelected = bone.id === selectedBoneId
-          const dx = bone.tailX - bone.headX
-          const dy = bone.tailY - bone.headY
-          const len = Math.hypot(dx, dy)
 
-          // Bone body
+          // Bone line
           ctx.beginPath()
           ctx.moveTo(bone.headX, bone.headY)
           ctx.lineTo(bone.tailX, bone.tailY)
-          ctx.strokeStyle = isSelected ? '#f59e0b' : '#fbbf24'
+          ctx.strokeStyle = isSelected ? '#f59e0b' : 'rgba(251,191,36,0.8)'
           ctx.lineWidth = (isSelected ? 3 : 2) / zoom
           ctx.stroke()
 
-          // Head (tip)
+          // Head dot (tip)
           ctx.beginPath()
-          ctx.arc(bone.headX, bone.headY, 5 / zoom, 0, Math.PI * 2)
+          ctx.arc(bone.headX, bone.headY, 6 / zoom, 0, Math.PI * 2)
           ctx.fillStyle = isSelected ? '#f59e0b' : '#fbbf24'
           ctx.fill()
-          ctx.strokeStyle = '#fff'
+          ctx.strokeStyle = 'white'
           ctx.lineWidth = 1.5 / zoom
           ctx.stroke()
 
-          // Tail (root)
+          // Tail dot (root)
           ctx.beginPath()
           ctx.arc(bone.tailX, bone.tailY, 4 / zoom, 0, Math.PI * 2)
-          ctx.fillStyle = '#78350f'
+          ctx.fillStyle = '#92400e'
           ctx.fill()
           ctx.strokeStyle = '#fbbf24'
           ctx.lineWidth = 1.5 / zoom
           ctx.stroke()
 
           // Label
-          if (isSelected) {
-            ctx.fillStyle = 'rgba(245,158,11,0.9)'
-            ctx.font = `${10 / zoom}px monospace`
-            ctx.fillText(bone.label, bone.headX + 6 / zoom, bone.headY - 4 / zoom)
-          }
+          ctx.fillStyle = isSelected ? '#f59e0b' : 'rgba(251,191,36,0.7)'
+          ctx.font = `${11 / zoom}px monospace`
+          ctx.textAlign = 'left'
+          ctx.fillText(bone.label, bone.headX + 8 / zoom, bone.headY - 4 / zoom)
         }
       }
 
@@ -154,7 +188,7 @@ export default function MeshEditor() {
 
     draw()
     return () => cancelAnimationFrame(rafId)
-  }, [part, atlasUrl, showMesh, showBones, selectedBoneId, zoom, pan])
+  }, [part, atlasUrl, showMesh, showBones, selectedBoneId, zoom, pan, CW, CH])
 
   function screenToWorld(sx: number, sy: number) {
     const canvas = canvasRef.current!
@@ -172,16 +206,20 @@ export default function MeshEditor() {
   function hitTestBone(wx: number, wy: number) {
     if (!part) return null
     for (const bone of part.bones) {
-      if (Math.hypot(wx - bone.headX, wy - bone.headY) < 8 / zoom) return { id: bone.id, part: 'head' as const }
-      if (Math.hypot(wx - bone.tailX, wy - bone.tailY) < 8 / zoom) return { id: bone.id, part: 'tail' as const }
+      if (Math.hypot(wx - bone.headX, wy - bone.headY) < 10 / zoom)
+        return { id: bone.id, part: 'head' as const }
+      if (Math.hypot(wx - bone.tailX, wy - bone.tailY) < 10 / zoom)
+        return { id: bone.id, part: 'tail' as const }
     }
     return null
   }
 
   const handleMouseDown = useCallback((e: React.MouseEvent) => {
-    if (e.button === 1 || (e.button === 0 && e.altKey)) {
+    // Pan: space+drag or middle click
+    if (spaceRef.current || e.button === 1) {
       panRef.current = true
       lastMouseRef.current = { x: e.clientX, y: e.clientY }
+      e.preventDefault()
       return
     }
     if (e.button !== 0 || !part) return
@@ -196,16 +234,13 @@ export default function MeshEditor() {
     }
 
     if (mode === 'bone') {
-      // Place new bone
       const newBone: Bone = {
         id: uuid(),
         label: `bone_${part.bones.length + 1}`,
-        headX: x,
-        headY: y,
-        tailX: x,
-        tailY: y + 40,
+        headX: x, headY: y,
+        tailX: x, tailY: y + 50,
         parentId: selectedBoneId,
-        length: 40,
+        length: 50,
       }
       updatePart(part.id, { bones: [...part.bones, newBone] })
       setSelectedBoneId(newBone.id)
@@ -216,18 +251,23 @@ export default function MeshEditor() {
 
   const handleMouseMove = useCallback((e: React.MouseEvent) => {
     if (panRef.current) {
-      setPan((p) => ({ x: p.x + e.clientX - lastMouseRef.current.x, y: p.y + e.clientY - lastMouseRef.current.y }))
+      setPan((p) => ({
+        x: p.x + e.clientX - lastMouseRef.current.x,
+        y: p.y + e.clientY - lastMouseRef.current.y,
+      }))
       lastMouseRef.current = { x: e.clientX, y: e.clientY }
       return
     }
     if (!draggingBone || !part) return
     const { x, y } = screenToWorld(e.clientX, e.clientY)
-    const updated = part.bones.map((b) => {
-      if (b.id !== draggingBone.id) return b
-      if (draggingBone.part === 'head') return { ...b, headX: x, headY: y }
-      return { ...b, tailX: x, tailY: y }
+    updatePart(part.id, {
+      bones: part.bones.map((b) => {
+        if (b.id !== draggingBone.id) return b
+        return draggingBone.part === 'head'
+          ? { ...b, headX: x, headY: y }
+          : { ...b, tailX: x, tailY: y }
+      })
     })
-    updatePart(part.id, { bones: updated })
   }, [draggingBone, part, zoom, pan])
 
   const handleMouseUp = useCallback(() => {
@@ -235,32 +275,54 @@ export default function MeshEditor() {
     setDraggingBone(null)
   }, [])
 
+  const handleWheel = useCallback((e: WheelEvent) => {
+    e.preventDefault()
+    const delta = e.deltaY > 0 ? 0.9 : 1.1
+    setZoom((z) => Math.max(0.1, Math.min(8, z * delta)))
+  }, [])
+
+  useEffect(() => {
+    const canvas = canvasRef.current
+    if (!canvas) return
+    canvas.addEventListener('wheel', handleWheel, { passive: false })
+    return () => canvas.removeEventListener('wheel', handleWheel)
+  }, [handleWheel])
+
   function autoWeights() {
-    if (!part) return
+    if (!part || part.bones.length === 0) return
     const weights = autoWeightPaint(part.vertices, part.bones)
     updatePart(part.id, { weights })
   }
 
-  function handleWheel(e: React.WheelEvent) {
-    e.preventDefault()
-    setZoom((z) => Math.max(0.2, Math.min(6, z * (e.deltaY > 0 ? 0.9 : 1.1))))
+  function resetView() {
+    setZoom(1)
+    setPan({ x: 0, y: 0 })
   }
+
+  // Auto-fit part on selection
+  useEffect(() => {
+    if (!part) return
+    if (part.uvRegion) {
+      const fitZoom = Math.min(
+        (CW * 0.7) / part.uvRegion.width,
+        (CH * 0.7) / part.uvRegion.height
+      )
+      setZoom(Math.max(0.1, Math.min(4, fitZoom)))
+      setPan({ x: 0, y: 0 })
+    }
+  }, [selectedPartId])
+
+  const cursor = panRef.current ? 'grabbing' : spaceRef.current ? 'grab' : mode === 'bone' ? 'crosshair' : 'default'
 
   return (
     <div className="flex flex-col h-full overflow-hidden bg-background">
       {/* Toolbar */}
-      <div className="border-b border-border px-4 py-2 flex items-center gap-2 shrink-0">
-        <Button
-          size="sm" variant={mode === 'select' ? 'default' : 'outline'}
-          onClick={() => setMode('select')}
-        >
+      <div className="border-b border-border px-4 py-2 flex items-center gap-2 shrink-0 flex-wrap">
+        <Button size="sm" variant={mode === 'select' ? 'default' : 'outline'} onClick={() => setMode('select')}>
           <RiCursorLine className="w-3.5 h-3.5 mr-1" />
           Select
         </Button>
-        <Button
-          size="sm" variant={mode === 'bone' ? 'default' : 'outline'}
-          onClick={() => setMode('bone')}
-        >
+        <Button size="sm" variant={mode === 'bone' ? 'default' : 'outline'} onClick={() => setMode('bone')}>
           <PiBone className="w-3.5 h-3.5 mr-1" />
           Add Bone
         </Button>
@@ -278,68 +340,82 @@ export default function MeshEditor() {
           <RiMagicLine className="w-3.5 h-3.5 mr-1" />
           Auto Weights
         </Button>
+        <Button size="sm" variant="ghost" onClick={resetView}>
+          Reset View
+        </Button>
 
-        <span className="ml-auto text-xs text-muted-foreground">
-          {part ? `${part.label} — ${part.bones.length} bones · ${part.weights.length} weights` : 'Select a part from the list'}
-        </span>
+        <div className="ml-auto flex items-center gap-3">
+          <span className="text-xs text-muted-foreground tabular-nums">{Math.round(zoom * 100)}%</span>
+          <span className="text-xs text-muted-foreground">
+            {part
+              ? `${part.label} — ${part.bones.length} bones`
+              : 'Select a part from the left list'}
+          </span>
+        </div>
       </div>
 
       <div className="flex flex-1 overflow-hidden">
-        {/* Canvas */}
-        <div className="flex-1 flex items-center justify-center bg-muted/20 overflow-hidden">
+        {/* Canvas — fills available space */}
+        <div ref={containerRef} className="flex-1 overflow-hidden relative bg-muted/10">
           <canvas
             ref={canvasRef}
             width={CW}
             height={CH}
-            className="rounded-lg border border-border"
-            style={{ cursor: mode === 'bone' ? 'crosshair' : panRef.current ? 'grabbing' : 'default' }}
+            className="absolute inset-0 w-full h-full"
+            style={{ cursor }}
             onMouseDown={handleMouseDown}
             onMouseMove={handleMouseMove}
             onMouseUp={handleMouseUp}
             onMouseLeave={handleMouseUp}
-            onWheel={handleWheel}
             onContextMenu={(e) => e.preventDefault()}
           />
+          {/* Hint overlay */}
+          <div className="absolute bottom-3 left-3 text-[10px] text-muted-foreground bg-background/60 backdrop-blur px-2 py-1 rounded pointer-events-none">
+            Space+drag = pan · Scroll = zoom · Click bone head/tail to drag
+          </div>
         </div>
 
         {/* Bone list panel */}
-        <div className="w-52 border-l border-border overflow-y-auto bg-background flex flex-col">
+        <div className="w-52 border-l border-border overflow-y-auto bg-background flex flex-col shrink-0">
           <div className="px-3 py-2 border-b border-border">
             <span className="text-xs font-medium text-muted-foreground uppercase tracking-wider">
               Bones {part ? `(${part.bones.length})` : ''}
             </span>
           </div>
 
-          {part?.bones.map((bone) => (
-            <div
-              key={bone.id}
-              onClick={() => setSelectedBoneId(bone.id)}
-              className={cn(
-                'flex items-center gap-2 px-3 py-2 cursor-pointer text-xs transition-colors',
-                'hover:bg-accent hover:text-accent-foreground',
-                selectedBoneId === bone.id && 'bg-accent text-accent-foreground'
-              )}
-            >
-              <PiBone className="w-3.5 h-3.5 text-yellow-500 shrink-0" />
-              <span className="flex-1 truncate">{bone.label}</span>
-              <Button
-                variant="ghost" size="icon" className="h-5 w-5 hover:text-destructive opacity-0 group-hover:opacity-100"
-                onClick={(e) => {
-                  e.stopPropagation()
-                  if (!part) return
-                  updatePart(part.id, { bones: part.bones.filter((b) => b.id !== bone.id) })
-                  if (selectedBoneId === bone.id) setSelectedBoneId(null)
-                }}
-              >
-                <RiDeleteBinLine className="w-3 h-3" />
-              </Button>
-            </div>
-          ))}
-
-          {(!part || part.bones.length === 0) && (
-            <p className="text-xs text-muted-foreground text-center mt-4 px-3">
-              {part ? 'No bones yet. Use "Add Bone" mode.' : 'Select a part first.'}
+          {(!part || part.bones.length === 0) ? (
+            <p className="text-xs text-muted-foreground text-center mt-4 px-3 leading-relaxed">
+              {part
+                ? 'No bones yet.\nSwitch to "Add Bone" and click on the mesh.'
+                : 'Select a part first.'}
             </p>
+          ) : (
+            part.bones.map((bone) => (
+              <div
+                key={bone.id}
+                onClick={() => setSelectedBoneId(bone.id)}
+                className={cn(
+                  'flex items-center gap-2 px-3 py-2 cursor-pointer text-xs transition-colors group',
+                  'hover:bg-accent hover:text-accent-foreground',
+                  selectedBoneId === bone.id && 'bg-accent text-accent-foreground'
+                )}
+              >
+                <PiBone className="w-3.5 h-3.5 text-yellow-500 shrink-0" />
+                <span className="flex-1 truncate">{bone.label}</span>
+                <Button
+                  variant="ghost" size="icon"
+                  className="h-5 w-5 hover:text-destructive opacity-0 group-hover:opacity-100"
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    if (!part) return
+                    updatePart(part.id, { bones: part.bones.filter((b) => b.id !== bone.id) })
+                    if (selectedBoneId === bone.id) setSelectedBoneId(null)
+                  }}
+                >
+                  <RiDeleteBinLine className="w-3 h-3" />
+                </Button>
+              </div>
+            ))
           )}
         </div>
       </div>
@@ -347,19 +423,25 @@ export default function MeshEditor() {
   )
 }
 
+// Image cache with crossOrigin support
 const imgCache = new Map<string, HTMLImageElement>()
 function getImage(url: string): HTMLImageElement | null {
   if (imgCache.has(url)) return imgCache.get(url)!
-  const img = new Image(); img.src = url
+  const img = new Image()
+  img.crossOrigin = 'anonymous'
   img.onload = () => imgCache.set(url, img)
-  return img.complete ? img : null
+  img.onerror = () => console.warn('Failed to load:', url)
+  img.src = url
+  return null // return null until loaded, next frame will pick it up
 }
 
 function drawCheckerboard(ctx: CanvasRenderingContext2D, w: number, h: number) {
-  const s = 16
-  for (let x = 0; x < w; x += s)
+  const s = 20
+  for (let x = 0; x < w; x += s) {
     for (let y = 0; y < h; y += s) {
-      ctx.fillStyle = ((x / s + y / s) % 2 === 0) ? 'hsl(var(--muted))' : 'hsl(var(--muted)/0.5)'
+      const isEven = ((x / s) + (y / s)) % 2 === 0
+      ctx.fillStyle = isEven ? 'hsl(var(--muted)/0.4)' : 'hsl(var(--muted)/0.2)'
       ctx.fillRect(x, y, s, s)
     }
+  }
 }
